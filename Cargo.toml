@@ -47,7 +47,7 @@ libc = "0.2.186" # open the cookie file with O_NONBLOCK
 
 [dev-dependencies]
 anyhow = "1.0.102"
-bitcoind = { version = "0.42.0", features = [
+bitcoind = { version = "0.43.2", features = [
   "download",
 ] } # try keep in sync with corepc-types
 proptest = { version = "1.11.0", default-features = false, features = ["std"] }
