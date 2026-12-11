@@ -55,7 +55,7 @@ version features fails to compile.
 For example, to use Bitcoin Core 30:
 
 ```toml
-bitcoind-async-client = { version = "0.16", default-features = false, features = ["30_2"] }
+bitcoind-async-client = { version = "0.17", default-features = false, features = ["30_2"] }
 ```
 
 A version feature does not support other Core majors. Newer daemons may add fields
