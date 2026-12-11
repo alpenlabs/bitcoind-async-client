@@ -68,7 +68,13 @@ where
 /// The different authentication methods for the client.
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Auth {
-    /// Authenticate with a username and password.
+    /// Send no `Authorization` header.
+    ///
+    /// Useful for hosted Bitcoin RPC providers that authenticate via the URL
+    /// path (for example `/v2/<key>`) and reject requests containing a `Basic`
+    /// `Authorization` header.
+    None,
+    /// Authenticate with a username and password using HTTP Basic auth.
     UserPass(String, String),
     /// Read credentials from bitcoind's cookie file. After a 401, the client reads
     /// the file again and retries the request once if the cookie changed, so it
@@ -80,45 +86,41 @@ pub enum Auth {
     /// bitcoind does. A proxy that returns 401 after forwarding a request could
     /// see that request twice.
     CookieFile(PathBuf),
+    /// Authenticate with an HTTP `Authorization: Bearer <token>` header.
+    Bearer(String),
 }
 
-impl Auth {
-    pub(crate) fn get_user_pass(self) -> ClientResult<(Option<String>, Option<String>)> {
-        match self {
-            Auth::UserPass(u, p) => Ok((Some(u), Some(p))),
-            Auth::CookieFile(path) => {
-                let file = open_cookie_file(&path)
-                    .map_err(|e| ClientError::Other(format!("Could not read cookie file: {e}")))?;
-                // Check the opened file, not the path, so the path can't be
-                // swapped between the check and the read.
-                let metadata = file
-                    .metadata()
-                    .map_err(|e| ClientError::Other(format!("Could not read cookie file: {e}")))?;
-                if !metadata.is_file() {
-                    return Err(ClientError::Other(
-                        "Cookie file is not a regular file".into(),
-                    ));
-                }
-                let mut bytes = Vec::new();
-                file.take(MAX_COOKIE_FILE_BYTES + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(|e| ClientError::Other(format!("Could not read cookie file: {e}")))?;
-                if bytes.len() as u64 > MAX_COOKIE_FILE_BYTES {
-                    return Err(ClientError::Other("Cookie file is too large".into()));
-                }
-                let contents = std::str::from_utf8(&bytes)
-                    .map_err(|_| ClientError::Other("Invalid cookie file".into()))?;
-                let line = contents
-                    .lines()
-                    .next()
-                    .ok_or(ClientError::Other("Invalid cookie file".into()))?;
-                let colon = line
-                    .find(':')
-                    .ok_or(ClientError::Other("Invalid cookie file".to_string()))?;
-                Ok((Some(line[..colon].into()), Some(line[colon + 1..].into())))
-            }
-        }
+/// Reads `username:password` credentials from a bitcoind cookie file.
+fn read_cookie_file(path: &Path) -> ClientResult<(String, String)> {
+    let file = open_cookie_file(path)
+        .map_err(|e| ClientError::Other(format!("Could not read cookie file: {e}")))?;
+    // Check the opened file, not the path, so the path can't be
+    // swapped between the check and the read.
+    let metadata = file
+        .metadata()
+        .map_err(|e| ClientError::Other(format!("Could not read cookie file: {e}")))?;
+    if !metadata.is_file() {
+        return Err(ClientError::Other(
+            "Cookie file is not a regular file".into(),
+        ));
     }
+    let mut bytes = Vec::new();
+    file.take(MAX_COOKIE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| ClientError::Other(format!("Could not read cookie file: {e}")))?;
+    if bytes.len() as u64 > MAX_COOKIE_FILE_BYTES {
+        return Err(ClientError::Other("Cookie file is too large".into()));
+    }
+    let contents = std::str::from_utf8(&bytes)
+        .map_err(|_| ClientError::Other("Invalid cookie file".into()))?;
+    let line = contents
+        .lines()
+        .next()
+        .ok_or(ClientError::Other("Invalid cookie file".into()))?;
+    let colon = line
+        .find(':')
+        .ok_or(ClientError::Other("Invalid cookie file".to_string()))?;
+    Ok((line[..colon].into(), line[colon + 1..].into()))
 }
 
 /// Opens a cookie file for reading without blocking if the path is a FIFO.
@@ -132,17 +134,17 @@ fn open_cookie_file(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
-/// Basic auth credentials, shared by all clones of a [`Client`].
+/// Auth credentials, shared by all clones of a [`Client`].
 struct Credentials {
     /// Cookie file to re-read after a 401, for [`Auth::CookieFile`].
     cookie_file: Option<PathBuf>,
-    /// Current `Authorization` header value.
-    header: RwLock<Arc<str>>,
+    /// Current `Authorization` header value, or `None` when auth is disabled.
+    header: RwLock<Option<Arc<str>>>,
 }
 
 impl Credentials {
     /// Returns an owned snapshot of the current authorization header.
-    fn header(&self) -> Arc<str> {
+    fn header(&self) -> Option<Arc<str>> {
         self.header
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -151,19 +153,19 @@ impl Credentials {
 
     /// Re-reads the cookie on a blocking thread after a request sent with `stale`
     /// got a 401. Returns true when a retry may succeed.
-    async fn refresh(&self, stale: &str) -> bool {
+    async fn refresh(&self, stale: Option<&str>) -> bool {
         let Some(path) = &self.cookie_file else {
             return false;
         };
         // Another clone or task may have reloaded the cookie already.
-        if &*self.header() != stale {
+        if self.header().as_deref() != stale {
             return true;
         }
         let path = path.clone();
         let result =
-            tokio::task::spawn_blocking(move || authorization_header(Auth::CookieFile(path))).await;
+            tokio::task::spawn_blocking(move || read_cookie_authorization_header(&path)).await;
         match result {
-            Ok(Ok(header)) if &*header != stale => self.publish(stale, header),
+            Ok(Ok(header)) if Some(&*header) != stale => self.publish(stale, header),
             Ok(Ok(_)) => false,
             Ok(Err(err)) => {
                 warn!(%err, "Error refreshing RPC credentials");
@@ -179,27 +181,51 @@ impl Credentials {
     /// Replaces the header only if it still holds `stale`, so a slow refresh
     /// cannot roll back a newer cookie. Returns true because a retry with the
     /// current header may succeed.
-    fn publish(&self, stale: &str, header: Arc<str>) -> bool {
+    fn publish(&self, stale: Option<&str>, header: Arc<str>) -> bool {
         let mut current = self.header.write().unwrap_or_else(PoisonError::into_inner);
-        if &**current == stale {
-            *current = header;
+        if current.as_deref() == stale {
+            *current = Some(header);
         }
         true
     }
 }
 
-/// Builds a Basic authorization header from nonempty credentials.
-fn authorization_header(auth: Auth) -> ClientResult<Arc<str>> {
-    let (username_opt, password_opt) = auth.get_user_pass()?;
-    let (Some(username), Some(password)) = (
-        username_opt.filter(|u| !u.is_empty()),
-        password_opt.filter(|p| !p.is_empty()),
-    ) else {
+/// Builds a Basic `Authorization` header from nonempty credentials.
+fn basic_authorization_header(username: &str, password: &str) -> ClientResult<Arc<str>> {
+    if username.is_empty() || password.is_empty() {
         return Err(ClientError::MissingUserPassword);
-    };
+    }
 
     let user_pw = general_purpose::STANDARD.encode(format!("{username}:{password}"));
     Ok(format!("Basic {user_pw}").into())
+}
+
+/// Reads a cookie file and builds a Basic `Authorization` header.
+fn read_cookie_authorization_header(path: &Path) -> ClientResult<Arc<str>> {
+    let (username, password) = read_cookie_file(path)?;
+    basic_authorization_header(&username, &password)
+}
+
+/// Builds the HTTP `Authorization` header value for the given [`Auth`] method.
+fn authorization_header(auth: Auth) -> ClientResult<Option<Arc<str>>> {
+    match auth {
+        Auth::None => Ok(None),
+        Auth::UserPass(username, password) => {
+            basic_authorization_header(&username, &password).map(Some)
+        }
+        Auth::CookieFile(path) => read_cookie_authorization_header(&path).map(Some),
+        Auth::Bearer(token) => {
+            if token.is_empty() {
+                return Err(ClientError::Other("Bearer token must not be empty".into()));
+            }
+            if token.bytes().any(|b| !b.is_ascii_graphic()) {
+                return Err(ClientError::Other(
+                    "Bearer token contains invalid characters".into(),
+                ));
+            }
+            Ok(Some(format!("Bearer {token}").into()))
+        }
+    }
 }
 
 /// An `async` client for interacting with a `bitcoind` instance.
@@ -208,7 +234,7 @@ pub struct Client {
     /// The URL of the `bitcoind` instance.
     url: String,
 
-    /// Basic auth credentials shared by all clones.
+    /// Auth credentials shared by all clones.
     credentials: Arc<Credentials>,
 
     /// The timeout for requests in seconds.
@@ -253,7 +279,7 @@ struct Response<R> {
 }
 
 impl Client {
-    /// Creates a new [`Client`] with the given URL, username, and password.
+    /// Creates a new [`Client`] with the given URL and authentication method.
     pub fn new(
         url: String,
         auth: Auth,
@@ -263,7 +289,7 @@ impl Client {
     ) -> ClientResult<Self> {
         let cookie_file = match &auth {
             Auth::CookieFile(path) => Some(path.clone()),
-            Auth::UserPass(..) => None,
+            Auth::None | Auth::UserPass(..) | Auth::Bearer(..) => None,
         };
         let credentials = Arc::new(Credentials {
             cookie_file,
@@ -319,12 +345,14 @@ impl Client {
 
             // bitcoind never redirects. Following a redirect would resend the
             // credentials and the request body to whatever host it names.
-            let request = post(&self.url)
-                .with_header("Authorization", &*authorization)
+            let mut request = post(&self.url)
                 .with_header("Content-Type", "application/json")
                 .with_body(body)
                 .with_timeout(Duration::from_secs(self.timeout))
                 .with_max_redirects(0);
+            if let Some(authorization) = authorization.as_deref() {
+                request = request.with_header("Authorization", authorization);
+            }
 
             let response = self.http_client.send_async(request).await;
 
@@ -333,7 +361,7 @@ impl Client {
                     let status_code = resp.status_code;
                     if status_code == 401
                         && !auth_refreshed
-                        && self.credentials.refresh(&authorization).await
+                        && self.credentials.refresh(authorization.as_deref()).await
                     {
                         auth_refreshed = true;
                         debug!(%method, "Retrying RPC with refreshed credentials");
@@ -547,6 +575,7 @@ mod tests {
         assert!(output.contains("importdescriptors"));
         assert!(output.contains("listdescriptors"));
         assert!(output.contains("status_code=200"));
+        let auth_header = client.credentials.header().unwrap();
         for secret in [
             "request-private-key",
             "response-private-key",
@@ -556,7 +585,7 @@ mod tests {
             "rpc-password-secret",
             "private-wallet",
             "url-secret",
-            &client.credentials.header(),
+            &auth_header,
         ] {
             assert!(!output.contains(secret), "sensitive value appeared in logs");
         }
@@ -677,14 +706,148 @@ mod tests {
         (format!("http://{addr}"), stop, server)
     }
 
-    fn assert_authorization(head: &str, cookie: &str) {
-        let header = head.lines().find_map(|line| {
+    fn authorization_header_from_request(head: &str) -> Option<&str> {
+        head.lines().find_map(|line| {
             let (name, value) = line.split_once(':')?;
             name.eq_ignore_ascii_case("Authorization")
                 .then_some(value.trim())
-        });
+        })
+    }
+
+    fn assert_authorization(head: &str, cookie: &str) {
         let expected = format!("Basic {}", general_purpose::STANDARD.encode(cookie));
-        assert_eq!(header, Some(expected.as_str()));
+        assert_eq!(
+            authorization_header_from_request(head),
+            Some(expected.as_str())
+        );
+    }
+
+    async fn single_ok_server() -> (String, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let head = read_http_request(&mut stream).await;
+            write_json_response(&mut stream, r#"{"result":"ok","error":null,"id":0}"#).await;
+            head
+        });
+        (format!("http://{addr}"), server)
+    }
+
+    #[test]
+    fn auth_none_produces_no_header() {
+        assert_eq!(authorization_header(Auth::None).unwrap(), None);
+    }
+
+    #[test]
+    fn auth_bearer_produces_bearer_header() {
+        let header = authorization_header(Auth::Bearer("token".into())).unwrap();
+        assert_eq!(header.as_deref(), Some("Bearer token"));
+    }
+
+    #[test]
+    fn auth_bearer_rejects_empty_and_invalid_tokens() {
+        for invalid in ["", "tok\r\nX-Injected: 1", "tok\n", "Bearer tok", "tok\0en"] {
+            assert!(
+                authorization_header(Auth::Bearer(invalid.into())).is_err(),
+                "expected bearer token {invalid:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn auth_user_pass_produces_basic_header_and_rejects_empty() {
+        let header = authorization_header(Auth::UserPass("user".into(), "pass".into())).unwrap();
+        assert_eq!(header.as_deref(), Some("Basic dXNlcjpwYXNz"));
+        assert_eq!(
+            authorization_header(Auth::UserPass("".into(), "pass".into())),
+            Err(ClientError::MissingUserPassword)
+        );
+        assert_eq!(
+            authorization_header(Auth::UserPass("user".into(), "".into())),
+            Err(ClientError::MissingUserPassword)
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_none_sends_no_authorization_header() {
+        let (base_url, server) = single_ok_server().await;
+        let client = Client::new(
+            format!("{base_url}/v2/api-key"),
+            Auth::None,
+            Some(0),
+            None,
+            Some(5),
+        )
+        .unwrap();
+
+        let result: String = client.call("ping", &[]).await.unwrap();
+        assert_eq!(result, "ok");
+        let head = server.await.unwrap();
+        assert_eq!(authorization_header_from_request(&head), None);
+    }
+
+    #[tokio::test]
+    async fn auth_bearer_sends_bearer_authorization_header() {
+        let (url, server) = single_ok_server().await;
+        let client =
+            Client::new(url, Auth::Bearer("token".into()), Some(0), None, Some(5)).unwrap();
+
+        let result: String = client.call("ping", &[]).await.unwrap();
+        assert_eq!(result, "ok");
+        let head = server.await.unwrap();
+        assert_eq!(
+            authorization_header_from_request(&head),
+            Some("Bearer token")
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_user_pass_sends_basic_authorization_header() {
+        let (url, server) = single_ok_server().await;
+        let client = Client::new(
+            url,
+            Auth::UserPass("user".into(), "pass".into()),
+            Some(0),
+            None,
+            Some(5),
+        )
+        .unwrap();
+
+        let result: String = client.call("ping", &[]).await.unwrap();
+        assert_eq!(result, "ok");
+        let head = server.await.unwrap();
+        assert_authorization(&head, "user:pass");
+    }
+
+    #[tokio::test]
+    async fn auth_none_401_is_not_retried() {
+        let (url, stop, server) = auth_server(false).await;
+        let client = Client::new(url, Auth::None, Some(0), None, Some(5)).unwrap();
+
+        let error = client.call::<Value>("ping", &[]).await.unwrap_err();
+        assert!(matches!(error, ClientError::Status(401, _)));
+        stop.send(()).unwrap();
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(authorization_header_from_request(&requests[0]), None);
+    }
+
+    #[tokio::test]
+    async fn auth_bearer_401_is_not_retried() {
+        let (url, stop, server) = auth_server(false).await;
+        let client =
+            Client::new(url, Auth::Bearer("token".into()), Some(0), None, Some(5)).unwrap();
+
+        let error = client.call::<Value>("ping", &[]).await.unwrap_err();
+        assert!(matches!(error, ClientError::Status(401, _)));
+        stop.send(()).unwrap();
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            authorization_header_from_request(&requests[0]),
+            Some("Bearer token")
+        );
     }
 
     #[tokio::test]
@@ -782,7 +945,7 @@ mod tests {
         let path = temp_cookie_file("no-newline");
         std::fs::write(&path, "user:pass").unwrap();
         let header = authorization_header(Auth::CookieFile(path.clone())).unwrap();
-        assert_eq!(&*header, "Basic dXNlcjpwYXNz");
+        assert_eq!(header.as_deref(), Some("Basic dXNlcjpwYXNz"));
         std::fs::remove_file(path).unwrap();
     }
 
@@ -791,7 +954,7 @@ mod tests {
         let path = temp_cookie_file("crlf");
         std::fs::write(&path, "user:pass\r\n").unwrap();
         let header = authorization_header(Auth::CookieFile(path.clone())).unwrap();
-        assert_eq!(&*header, "Basic dXNlcjpwYXNz");
+        assert_eq!(header.as_deref(), Some("Basic dXNlcjpwYXNz"));
         std::fs::remove_file(path).unwrap();
     }
 
@@ -860,20 +1023,20 @@ mod tests {
     fn cookie_refresh_keeps_newer_header() {
         let credentials = Credentials {
             cookie_file: None,
-            header: RwLock::new(Arc::from("newer")),
+            header: RwLock::new(Some(Arc::from("newer"))),
         };
 
-        assert!(credentials.publish("stale", Arc::from("older")));
-        assert_eq!(&*credentials.header(), "newer");
-        assert!(credentials.publish("newer", Arc::from("latest")));
-        assert_eq!(&*credentials.header(), "latest");
+        assert!(credentials.publish(Some("stale"), Arc::from("older")));
+        assert_eq!(credentials.header().as_deref(), Some("newer"));
+        assert!(credentials.publish(Some("newer"), Arc::from("latest")));
+        assert_eq!(credentials.header().as_deref(), Some("latest"));
     }
 
     #[test]
     fn credentials_recover_from_poisoned_lock() {
         let credentials = Credentials {
             cookie_file: None,
-            header: RwLock::new(Arc::from("stale")),
+            header: RwLock::new(Some(Arc::from("stale"))),
         };
         let result = std::panic::catch_unwind(|| {
             let _guard = credentials
@@ -884,9 +1047,9 @@ mod tests {
         });
         assert!(result.is_err());
 
-        assert_eq!(&*credentials.header(), "stale");
-        assert!(credentials.publish("stale", Arc::from("fresh")));
-        assert_eq!(&*credentials.header(), "fresh");
+        assert_eq!(credentials.header().as_deref(), Some("stale"));
+        assert!(credentials.publish(Some("stale"), Arc::from("fresh")));
+        assert_eq!(credentials.header().as_deref(), Some("fresh"));
     }
 
     #[tokio::test]
