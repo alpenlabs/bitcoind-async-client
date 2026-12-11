@@ -30,6 +30,17 @@
 //! # }
 //! ```
 //!
+//! # Authentication
+//!
+//! [`Auth`] supports four authentication methods:
+//!
+//! - [`Auth::UserPass`]: HTTP Basic auth with a username and password.
+//! - [`Auth::CookieFile`]: HTTP Basic auth read from `bitcoind`'s cookie file, with automatic
+//!   reload on `401 Unauthorized`.
+//! - [`Auth::Bearer`]: HTTP `Authorization: Bearer <token>` auth.
+//! - [`Auth::None`]: Sends no `Authorization` header (useful for hosted RPC providers that
+//!   authenticate via URL path).
+//!
 //! # License
 //!
 //! This work is dual-licensed under MIT and Apache 2.0.

@@ -28,6 +28,15 @@ let client = Client::new(
 let blockchain_info = client.get_blockchain_info().await?;
 ```
 
+### Authentication
+
+`Auth` supports four modes:
+
+- `Auth::UserPass(user, pass)` — HTTP Basic auth with username and password.
+- `Auth::CookieFile(path)` — HTTP Basic auth read from `bitcoind`'s cookie file (automatically reloaded on `401`).
+- `Auth::Bearer(token)` — HTTP `Authorization: Bearer <token>` header.
+- `Auth::None` — omits the `Authorization` header (for hosted providers such as Alchemy that authenticate via the URL path).
+
 ## Bitcoin Core versions
 
 | Feature | Bitcoin Core | Tested against | Default |
