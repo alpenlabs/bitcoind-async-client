@@ -130,9 +130,9 @@ dependencies = [
 
 [[package]]
 name = "bitcoind"
-version = "0.43.2"
+version = "0.44.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "210a8c06a273474440b1d9d3e87ca192cf2fe610797b11331ebecbfd9cf65725"
+checksum = "3b71fe0ad5ef197c44a7660658b7221cb0f55c3e2a69565b0f50cf0579b4c2bf"
 dependencies = [
  "anyhow",
  "bitcoin_hashes",
@@ -153,7 +153,7 @@ dependencies = [
  "bitcoin",
  "bitcoind",
  "bitreq",
- "corepc-types 0.17.0",
+ "corepc-types",
  "hex-conservative 0.2.2",
  "libc",
  "proptest",
@@ -211,25 +211,14 @@ checksum = "2fd1289c04a9ea8cb22300a459a72a385d7c73d3259e2ed7dcb2af674838cfa9"
 
 [[package]]
 name = "corepc-regtest-client"
-version = "0.18.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d31c915f51a65d3fb5f07732e385a4a3a33804c449a98041ae62fa354048233"
+checksum = "9402c08ed6ef0a78b435a599c4acf815a76af04a1c8dee54e2921ba91ee166ff"
 dependencies = [
  "bitcoin",
- "corepc-types 0.16.0",
+ "corepc-types",
  "jsonrpc",
  "log",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "corepc-types"
-version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fa32f494e25aa816dc5adfed14374676765deb0914b8fe8dfb63058866cce86"
-dependencies = [
- "bitcoin",
  "serde",
  "serde_json",
 ]
@@ -322,9 +311,9 @@ checksum = "4a5f13b858c8d314ee3e8f639011f7ccefe71f97f96e50151fb991f267928e2c"
 
 [[package]]
 name = "jsonrpc"
-version = "0.21.0"
+version = "0.21.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6802a88c69545937a980fcc973543364aa948d7a7c0f258eb8713a7781248f1c"
+checksum = "6188ee56fd18b84bc34c1e9c03f87ff8167d0e708cd22ab8e6e323cc2148c9a6"
 dependencies = [
  "base64 0.22.1",
  "bitreq",
